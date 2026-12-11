@@ -1,0 +1,7 @@
+fastapi
+uvicorn[standard]
+pytest
+httpx2
+ruff
+uuid6
+langchain-openrouter==0.3.0

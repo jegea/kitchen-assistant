@@ -1,0 +1,31 @@
+services:
+  api:
+    build:
+      context: ./api
+    ports:
+      - "${API_PORT:-8022}:8000"
+    volumes:
+      - .:/app
+      - claude_config:/claude-config
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      PYTHONPATH: /app/api
+      TERM: xterm-256color
+      CLAUDE_CONFIG_DIR: /claude-config
+      ANTHROPIC_BASE_URL: https://openrouter.ai/api
+      ANTHROPIC_AUTH_TOKEN: ${OPENROUTER_API_KEY:?OPENROUTER_API_KEY is required}
+      ANTHROPIC_API_KEY: ""
+      ANTHROPIC_MODEL: ${CLAUDE_CODE_MODEL:-google/gemini-2.5-flash-lite}
+      # Spoonacular API Configuration
+      SPOONACULAR_API_KEY: ${SPOONACULAR_API_KEY:?SPOONACULAR_API_KEY is required}
+      # OpenRouter / LangChain application configuration (independent of Claude Code)
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:?OPENROUTER_API_KEY is required}
+      LLM_MODEL: ${LLM_MODEL:-google/gemini-2.5-flash-lite}
+    working_dir: /app
+    stdin_open: true
+    tty: true
+    restart: unless-stopped
+
+volumes:
+  claude_config:
