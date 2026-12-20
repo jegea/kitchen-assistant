@@ -3,6 +3,7 @@
 import uuid
 from collections.abc import Iterator
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import httpx2
 import pytest
@@ -63,7 +64,11 @@ def use_provider() -> Iterator[Any]:
             base_url=SPOONACULAR_API_BASE_URL,
         )
         service = RecipeService(
-            SpoonacularClient(api_key=TEST_API_KEY, client=http_client)
+            SpoonacularClient(api_key=TEST_API_KEY, client=http_client),
+            chat_model=Mock(),
+        )
+        service._select_recipes = AsyncMock(
+            side_effect=lambda recipes, max_results: recipes[:max_results]
         )
         app.dependency_overrides[get_recipe_service] = lambda: service
         return captured

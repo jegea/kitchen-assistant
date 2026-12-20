@@ -2,11 +2,17 @@
 
 import copy
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import httpx2
 import pytest
 from app.clients.spoonacular_client import SPOONACULAR_API_BASE_URL, SpoonacularClient
-from app.models.schemas import RecipeRequest
+from app.models.schemas import (
+    RecipeRecommendation,
+    RecipeRequest,
+    RecipeSelection,
+    RecipeSelectionResult,
+)
 from app.services.recipe_service import (
     INVALID_INGREDIENTS,
     PROVIDER_AUTH_ERROR,
@@ -19,6 +25,7 @@ from app.services.recipe_service import (
     RecipeService,
     RecipeServiceError,
 )
+from langchain_core.language_models import BaseChatModel
 
 TEST_API_KEY = "test_spoonacular_api_key"
 
@@ -95,7 +102,35 @@ def build_service(
         transport=httpx2.MockTransport(handler),
         base_url=SPOONACULAR_API_BASE_URL,
     )
-    return RecipeService(SpoonacularClient(api_key=TEST_API_KEY, client=http_client))
+
+    service = RecipeService(
+        client=SpoonacularClient(api_key=TEST_API_KEY, client=http_client),
+        chat_model=Mock(spec=BaseChatModel),
+    )
+
+    service._select_recipes = AsyncMock(
+        side_effect=lambda recipes, max_results: recipes[:max_results]
+    )
+
+    return service
+
+
+def build_selection_service(
+    response: RecipeSelectionResult,
+) -> tuple[RecipeService, Mock]:
+    """Build a RecipeService with a mocked structured LLM response."""
+    structured_model = Mock()
+    structured_model.ainvoke = AsyncMock(return_value=response)
+
+    chat_model = Mock(spec=BaseChatModel)
+    chat_model.with_structured_output.return_value = structured_model
+
+    service = RecipeService(
+        client=Mock(spec=SpoonacularClient),
+        chat_model=chat_model,
+    )
+
+    return service, chat_model
 
 
 def make_request(**changes: Any) -> RecipeRequest:
@@ -546,3 +581,240 @@ async def test_invalid_provider_response_is_translated(
         await service.recommend(make_request())
 
     assert excinfo.value.code == PROVIDER_INVALID_RESPONSE
+
+
+# --- LLM recipe selection ---------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_select_recipes_returns_valid_selections_with_model_reasons():
+    recipes = [
+        RecipeRecommendation(
+            recipe_id="716429",
+            name="Garlic Lemon Rice",
+            description="A simple rice dish.",
+            ingredients=["rice", "garlic", "lemon"],
+            available_ingredients=["rice", "garlic"],
+            missing_ingredients=["lemon"],
+            instructions=["Boil the rice.", "Add garlic."],
+            cooking_time=30,
+            match_reasons=["Uses 2 of the ingredients you provided."],
+            source_url="https://example.com/garlic-lemon-rice",
+        ),
+        RecipeRecommendation(
+            recipe_id="123456",
+            name="Chicken Rice",
+            description="A chicken and rice dish.",
+            ingredients=["chicken", "rice", "onion"],
+            available_ingredients=["chicken", "rice"],
+            missing_ingredients=["onion"],
+            instructions=["Cook the chicken.", "Add the rice."],
+            cooking_time=40,
+            match_reasons=["Ready in 40 minutes."],
+            source_url="https://example.com/chicken-rice",
+        ),
+    ]
+
+    llm_response = RecipeSelectionResult(
+        selections=[
+            RecipeSelection(
+                recipe_id="123456",
+                reason="A good match with your available ingredients.",
+            ),
+            RecipeSelection(
+                recipe_id="716429",
+                reason="A simple dish with only one missing ingredient.",
+            ),
+        ]
+    )
+
+    service, chat_model = build_selection_service(llm_response)
+
+    recommendations = await service._select_recipes(recipes, max_results=2)
+
+    assert [recipe.recipe_id for recipe in recommendations] == [
+        "123456",
+        "716429",
+    ]
+
+    assert recommendations[0].name == "Chicken Rice"
+    assert recommendations[0].ingredients == ["chicken", "rice", "onion"]
+    assert recommendations[0].instructions == [
+        "Cook the chicken.",
+        "Add the rice.",
+    ]
+    assert recommendations[0].source_url == "https://example.com/chicken-rice"
+    assert recommendations[0].match_reasons == [
+        "A good match with your available ingredients."
+    ]
+
+    assert recommendations[1].match_reasons == [
+        "A simple dish with only one missing ingredient."
+    ]
+
+    chat_model.with_structured_output.assert_called_once_with(
+        RecipeSelectionResult
+    )
+
+
+@pytest.mark.anyio
+async def test_select_recipes_ignores_unknown_recipe_ids():
+    recipes = [
+        RecipeRecommendation(
+            recipe_id="716429",
+            name="Garlic Lemon Rice",
+            description="A simple rice dish.",
+            ingredients=["rice", "garlic", "lemon"],
+            available_ingredients=["rice", "garlic"],
+            missing_ingredients=["lemon"],
+            instructions=["Boil the rice."],
+            cooking_time=30,
+            match_reasons=[],
+            source_url="https://example.com/garlic-lemon-rice",
+        ),
+        RecipeRecommendation(
+            recipe_id="123456",
+            name="Chicken Rice",
+            description="A chicken and rice dish.",
+            ingredients=["chicken", "rice"],
+            available_ingredients=["chicken", "rice"],
+            missing_ingredients=[],
+            instructions=["Cook the chicken."],
+            cooking_time=40,
+            match_reasons=[],
+            source_url="https://example.com/chicken-rice",
+        ),
+    ]
+
+    llm_response = RecipeSelectionResult(
+        selections=[
+            RecipeSelection(recipe_id="123456", reason="Good ingredient match."),
+            RecipeSelection(recipe_id="999999", reason="Another good recipe."),
+            RecipeSelection(recipe_id="716429", reason="Quick and simple."),
+        ]
+    )
+
+    service, _ = build_selection_service(llm_response)
+
+    recommendations = await service._select_recipes(recipes, max_results=3)
+
+    assert [recipe.recipe_id for recipe in recommendations] == [
+        "123456",
+        "716429",
+    ]
+
+
+@pytest.mark.anyio
+async def test_select_recipes_ignores_duplicate_recipe_ids():
+    recipes = [
+        RecipeRecommendation(
+            recipe_id="716429",
+            name="Garlic Lemon Rice",
+            description="A simple rice dish.",
+            ingredients=["rice", "garlic", "lemon"],
+            available_ingredients=["rice", "garlic"],
+            missing_ingredients=["lemon"],
+            instructions=["Boil the rice."],
+            cooking_time=30,
+            match_reasons=[],
+            source_url="https://example.com/garlic-lemon-rice",
+        ),
+        RecipeRecommendation(
+            recipe_id="123456",
+            name="Chicken Rice",
+            description="A chicken and rice dish.",
+            ingredients=["chicken", "rice"],
+            available_ingredients=["chicken", "rice"],
+            missing_ingredients=[],
+            instructions=["Cook the chicken."],
+            cooking_time=40,
+            match_reasons=[],
+            source_url="https://example.com/chicken-rice",
+        ),
+    ]
+
+    llm_response = RecipeSelectionResult(
+        selections=[
+            RecipeSelection(
+                recipe_id="123456",
+                reason="Good ingredient match.",
+            ),
+            RecipeSelection(
+                recipe_id="123456",
+                reason="Another reason for the same recipe.",
+            ),
+            RecipeSelection(
+                recipe_id="716429",
+                reason="Quick and simple.",
+            ),
+        ]
+    )
+
+    service, _ = build_selection_service(llm_response)
+
+    recommendations = await service._select_recipes(recipes, max_results=3)
+
+    assert [recipe.recipe_id for recipe in recommendations] == [
+        "123456",
+        "716429",
+    ]
+    assert recommendations[0].match_reasons == ["Good ingredient match."]
+
+
+@pytest.mark.anyio
+async def test_select_recipes_respects_max_results():
+    recipes = [
+        RecipeRecommendation(
+            recipe_id="716429",
+            name="Garlic Lemon Rice",
+            description="A simple rice dish.",
+            ingredients=["rice", "garlic", "lemon"],
+            available_ingredients=["rice", "garlic"],
+            missing_ingredients=["lemon"],
+            instructions=["Boil the rice."],
+            cooking_time=30,
+            match_reasons=[],
+            source_url="https://example.com/garlic-lemon-rice",
+        ),
+        RecipeRecommendation(
+            recipe_id="123456",
+            name="Chicken Rice",
+            description="A chicken and rice dish.",
+            ingredients=["chicken", "rice"],
+            available_ingredients=["chicken", "rice"],
+            missing_ingredients=[],
+            instructions=["Cook the chicken."],
+            cooking_time=40,
+            match_reasons=[],
+            source_url="https://example.com/chicken-rice",
+        ),
+        RecipeRecommendation(
+            recipe_id="789012",
+            name="Tomato Rice",
+            description="A tomato rice dish.",
+            ingredients=["rice", "tomato"],
+            available_ingredients=["rice", "tomato"],
+            missing_ingredients=[],
+            instructions=["Cook the rice with tomato."],
+            cooking_time=25,
+            match_reasons=[],
+            source_url="https://example.com/tomato-rice",
+        ),
+    ]
+
+    llm_response = RecipeSelectionResult(
+        selections=[
+            RecipeSelection(recipe_id="123456", reason="Best match."),
+            RecipeSelection(recipe_id="789012", reason="Quick to prepare."),
+            RecipeSelection(recipe_id="716429", reason="Another good option."),
+        ]
+    )
+
+    service, _ = build_selection_service(llm_response)
+
+    recommendations = await service._select_recipes(recipes, max_results=2)
+
+    assert [recipe.recipe_id for recipe in recommendations] == [
+        "123456",
+        "789012",
+    ]

@@ -1,5 +1,6 @@
 # api/app/services/recipe_service.py
 
+import json
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import ClassVar
@@ -8,11 +9,17 @@ from urllib.parse import urlparse
 import httpx2
 from app.clients.spoonacular_client import SpoonacularClient, SpoonacularResponseError
 from app.core.logging import get_logger
-from app.models.schemas import RecipeRecommendation, RecipeRequest
+from app.models.schemas import (
+    RecipeRecommendation,
+    RecipeRequest,
+    RecipeSelectionResult,
+)
 from app.models.spoonacular_models import (
     SpoonacularInstructionSection,
     SpoonacularRecipeSearchResponse,
 )
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 
 logger = get_logger(__name__)
 
@@ -253,16 +260,34 @@ class RecipeService:
     eligibility rules. Contains no FastAPI or HTTP status logic.
     """
 
-    def __init__(self, client: SpoonacularClient):
+    def __init__(
+        self,
+        client: SpoonacularClient,
+        chat_model: BaseChatModel,
+    ):
         self._client = client
+        self._chat_model = chat_model
 
-    async def recommend(self, request: RecipeRequest) -> list[RecipeRecommendation]:
+    async def recommend(
+        self,
+        request: RecipeRequest,
+    ) -> list[RecipeRecommendation]:
         """
         Returns up to request.max_results eligible recipes, in provider order.
-        An empty list is a valid result.
+        """
+        eligible = await self._find_eligible_recipes(request)
 
-        Raises:
-            RecipeServiceError: For unsupported input or provider failures.
+        if not eligible:
+            return []
+
+        return await self._select_recipes(eligible, request.max_results)
+
+    async def _find_eligible_recipes(
+        self,
+        request: RecipeRequest,
+    ) -> list[RecipeRecommendation]:
+        """
+        Searches the provider and returns all deterministically eligible recipes.
         """
         ingredients = _normalise_ingredients(request.ingredients)
         diet_rules = _resolve_diet_rules(request.dietary_restrictions)
@@ -289,15 +314,92 @@ class RecipeService:
             ) from None
 
         eligible: list[RecipeRecommendation] = []
+
         for recipe in recipes:
             recommendation = _to_recommendation(
                 recipe, request.max_cooking_time, diet_rules
             )
             if recommendation is not None:
                 eligible.append(recommendation)
-                if len(eligible) >= request.max_results:
-                    break
+
         return eligible
+
+    def _get_structured_chat_model(self):
+        return self._chat_model.with_structured_output(RecipeSelectionResult)
+
+    async def _select_recipes(
+        self,
+        recipes: list[RecipeRecommendation],
+        max_results: int,
+    ) -> list[RecipeRecommendation]:
+        structured_model = self._get_structured_chat_model()
+
+        candidates = [
+            {
+                "recipe_id": recipe.recipe_id,
+                "name": recipe.name,
+                "ingredients": recipe.ingredients,
+                "available_ingredients": recipe.available_ingredients,
+                "missing_ingredients": recipe.missing_ingredients,
+                "cooking_time": recipe.cooking_time,
+            }
+            for recipe in recipes
+        ]
+
+        response = await structured_model.ainvoke(
+            [
+                SystemMessage(
+                    content=(
+                        "You are a recipe recommendation assistant. "
+                        "Select up to the requested number of recipes from "
+                        "the provided candidates. Consider ingredient matches, "
+                        "missing ingredients and cooking time. "
+                        "Only select recipes from the candidates. "
+                        "Return their exact recipe IDs and a brief reason "
+                        "for each selection."
+                    )
+                ),
+                HumanMessage(
+                    content=json.dumps(
+                        {
+                            "max_results": max_results,
+                            "recipes": candidates,
+                        }
+                    )
+                ),
+            ]
+        )
+
+        recipes_by_id = {recipe.recipe_id: recipe for recipe in recipes}
+        selected: list[RecipeRecommendation] = []
+        seen_ids: set[str] = set()
+
+        for selection in response.selections:
+            if selection.recipe_id in seen_ids:
+                logger.warning(
+                    "Ignoring duplicate recipe selection: %s",
+                    selection.recipe_id,
+                )
+                continue
+
+            seen_ids.add(selection.recipe_id)
+
+            recipe = recipes_by_id.get(selection.recipe_id)
+            if recipe is None:
+                logger.warning(
+                    "Ignoring unknown recipe selection: %s",
+                    selection.recipe_id,
+                )
+                continue
+
+            selected.append(
+                recipe.model_copy(update={"match_reasons": [selection.reason]})
+            )
+
+            if len(selected) >= max_results:
+                break
+
+        return selected
 
 
 def _log_discard(recipe_id: int, reason: str) -> None:

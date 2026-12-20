@@ -3,6 +3,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 import httpx2
+from app.clients.llm_client import create_chat_model
 from app.clients.spoonacular_client import SPOONACULAR_API_BASE_URL, SpoonacularClient
 from app.routers import health, recipes
 from app.services.recipe_service import RecipeService
@@ -22,7 +23,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     http_client = httpx2.AsyncClient(base_url=SPOONACULAR_API_BASE_URL)
     app.state.http_client = http_client
     app.state.recipe_service = RecipeService(
-        SpoonacularClient(api_key=api_key, client=http_client)
+        SpoonacularClient(api_key=api_key, client=http_client),
+        chat_model=create_chat_model(),
     )
     try:
         yield

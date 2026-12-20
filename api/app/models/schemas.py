@@ -38,3 +38,16 @@ class RecipeRecommendation(BaseModel):
 class RecipeResponse(BaseModel):
     request_id: UUID = Field(default_factory=uuid6.uuid7)
     recommendations: list[RecipeRecommendation]
+
+
+class RecipeSelection(BaseModel):
+    recipe_id: str = Field(description="ID of a recipe returned by the recipe search.")
+    reason: str = Field(
+        description="Brief explanation of why this recipe is recommended."
+    )
+
+
+class RecipeSelectionResult(BaseModel):
+    selections: list[RecipeSelection] = Field(
+        description="Selected recipes, ordered by recommendation relevance."
+    )
