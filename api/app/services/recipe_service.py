@@ -276,12 +276,28 @@ class RecipeService:
         """
         Returns up to request.max_results eligible recipes, in provider order.
         """
+        logger.info(
+            "Recipe recommendation started. Max results: %s.",
+            request.max_results,
+        )
+
         eligible = await self._find_eligible_recipes(request)
 
         if not eligible:
+            logger.info("No eligible recipes found. Recommendation completed.")
             return []
 
-        return await self._select_recipes(eligible, request.max_results)
+        recommendations = await self._select_recipes(
+            eligible,
+            request.max_results,
+        )
+
+        logger.info(
+            "Recipe recommendation completed. Returned %s recommendations.",
+            len(recommendations),
+        )
+
+        return recommendations
 
     async def _find_eligible_recipes(
         self,
@@ -294,6 +310,13 @@ class RecipeService:
         diet_rules = _resolve_diet_rules(request.dietary_restrictions)
         cuisines = _resolve_cuisines(request.preferences)
 
+        logger.debug(
+            "Recipe search criteria prepared. Ingredients: %s, dietary restrictions: %s, cuisines: %s.",
+            len(ingredients),
+            len(diet_rules),
+            len(cuisines),
+        )
+
         search_tool = create_recipe_search_tool(
             self._client,
             ingredients=ingredients,
@@ -305,6 +328,8 @@ class RecipeService:
 
         try:
             model_with_tools = self._chat_model.bind_tools([search_tool])
+
+            logger.info("Requesting recipe search through LLM tool calling.")
 
             response = await model_with_tools.ainvoke(
                 [
@@ -324,11 +349,18 @@ class RecipeService:
 
             tool_calls = response.tool_calls
 
+            logger.info(
+                "LLM returned %s tool calls.",
+                len(tool_calls),
+            )
+
             if len(tool_calls) != 1 or tool_calls[0]["name"] != "search_recipes":
                 raise RecipeServiceError(
                     "llm_tool_call_failed",
                     "The recipe assistant did not request a valid recipe search.",
                 )
+
+            logger.info("Executing search_recipes tool.")
 
             tool_result = await search_tool.ainvoke(tool_calls[0])
 
@@ -339,6 +371,11 @@ class RecipeService:
                 for item in recipes_data
             ]
 
+            logger.info(
+                "Spoonacular search completed. %s recipes returned.",
+                len(recipes),
+            )
+
         except httpx2.HTTPStatusError as exc:
             raise _status_error(exc.response.status_code) from None
         except httpx2.RequestError:
@@ -346,6 +383,10 @@ class RecipeService:
                 PROVIDER_UNAVAILABLE, "Recipe provider is unavailable or timed out."
             ) from None
         except SpoonacularResponseError:
+            logger.error(
+                "LLM tool calling failed. Expected exactly one search_recipes call, received %s.",
+                len(tool_calls),
+            )
             raise RecipeServiceError(
                 PROVIDER_INVALID_RESPONSE,
                 "Recipe provider returned an invalid response.",
@@ -383,6 +424,12 @@ class RecipeService:
             }
             for recipe in recipes
         ]
+
+        logger.info(
+            "Starting structured recipe selection. %s candidates, maximum %s results.",
+            len(recipes),
+            max_results,
+        )
 
         response = await structured_model.ainvoke(
             [
@@ -436,6 +483,11 @@ class RecipeService:
 
             if len(selected) >= max_results:
                 break
+
+        logger.info(
+            "Structured recipe selection completed. %s recipes selected.",
+            len(selected),
+        )
 
         return selected
 

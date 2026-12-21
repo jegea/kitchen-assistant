@@ -672,9 +672,7 @@ async def test_select_recipes_returns_valid_selections_with_model_reasons():
         "A simple dish with only one missing ingredient."
     ]
 
-    chat_model.with_structured_output.assert_called_once_with(
-        RecipeSelectionResult
-    )
+    chat_model.with_structured_output.assert_called_once_with(RecipeSelectionResult)
 
 
 @pytest.mark.anyio
