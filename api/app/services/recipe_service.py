@@ -18,6 +18,7 @@ from app.models.spoonacular_models import (
     SpoonacularInstructionSection,
     SpoonacularRecipeSearchResponse,
 )
+from app.tools.recipe_search import create_recipe_search_tool
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -293,17 +294,54 @@ class RecipeService:
         diet_rules = _resolve_diet_rules(request.dietary_restrictions)
         cuisines = _resolve_cuisines(request.preferences)
 
+        search_tool = create_recipe_search_tool(
+            self._client,
+            ingredients=ingredients,
+            max_cooking_time=request.max_cooking_time,
+            diet=_provider_diet(diet_rules),
+            intolerances=_provider_intolerances(diet_rules),
+            cuisines=cuisines,
+        )
+
         try:
-            recipes = await self._client.search_recipes(
-                ingredients=ingredients,
-                max_cooking_time=request.max_cooking_time,
-                diet=_provider_diet(diet_rules),
-                intolerances=_provider_intolerances(diet_rules),
-                cuisines=cuisines,
+            model_with_tools = self._chat_model.bind_tools([search_tool])
+
+            response = await model_with_tools.ainvoke(
+                [
+                    SystemMessage(
+                        content=(
+                            "You are a recipe search assistant. "
+                            "You must call the search_recipes tool exactly once "
+                            "to retrieve recipes. Do not invent or modify search "
+                            "criteria."
+                        )
+                    ),
+                    HumanMessage(
+                        content="Search for recipes matching the validated criteria."
+                    ),
+                ]
             )
+
+            tool_calls = response.tool_calls
+
+            if len(tool_calls) != 1 or tool_calls[0]["name"] != "search_recipes":
+                raise RecipeServiceError(
+                    "llm_tool_call_failed",
+                    "The recipe assistant did not request a valid recipe search.",
+                )
+
+            tool_result = await search_tool.ainvoke(tool_calls[0])
+
+            recipes_data = json.loads(tool_result.content)
+
+            recipes = [
+                SpoonacularRecipeSearchResponse.model_validate(item)
+                for item in recipes_data
+            ]
+
         except httpx2.HTTPStatusError as exc:
             raise _status_error(exc.response.status_code) from None
-        except httpx2.RequestError:  # Includes timeouts and connection errors.
+        except httpx2.RequestError:
             raise RecipeServiceError(
                 PROVIDER_UNAVAILABLE, "Recipe provider is unavailable or timed out."
             ) from None

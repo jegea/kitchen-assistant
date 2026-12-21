@@ -26,6 +26,7 @@ from app.services.recipe_service import (
     RecipeServiceError,
 )
 from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage
 
 TEST_API_KEY = "test_spoonacular_api_key"
 
@@ -103,9 +104,28 @@ def build_service(
         base_url=SPOONACULAR_API_BASE_URL,
     )
 
+    chat_model = Mock(spec=BaseChatModel)
+    model_with_tools = Mock()
+
+    model_with_tools.ainvoke = AsyncMock(
+        return_value=AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "search_recipes",
+                    "args": {},
+                    "id": "call_1",
+                    "type": "tool_call",
+                }
+            ],
+        )
+    )
+
+    chat_model.bind_tools.return_value = model_with_tools
+
     service = RecipeService(
         client=SpoonacularClient(api_key=TEST_API_KEY, client=http_client),
-        chat_model=Mock(spec=BaseChatModel),
+        chat_model=chat_model,
     )
 
     service._select_recipes = AsyncMock(

@@ -12,6 +12,7 @@ from app.main import app
 from app.routers.recipes import get_recipe_service
 from app.services.recipe_service import RecipeService
 from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
 
 TEST_API_KEY = "test_spoonacular_api_key"
 PROVIDER_SECRET_DETAIL = "provider-secret-detail"
@@ -63,9 +64,28 @@ def use_provider() -> Iterator[Any]:
             transport=httpx2.MockTransport(handler),
             base_url=SPOONACULAR_API_BASE_URL,
         )
+        chat_model = Mock()
+        model_with_tools = Mock()
+
+        model_with_tools.ainvoke = AsyncMock(
+            return_value=AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_recipes",
+                        "args": {},
+                        "id": "call_1",
+                        "type": "tool_call",
+                    }
+                ],
+            )
+        )
+
+        chat_model.bind_tools.return_value = model_with_tools
+
         service = RecipeService(
             SpoonacularClient(api_key=TEST_API_KEY, client=http_client),
-            chat_model=Mock(),
+            chat_model=chat_model,
         )
         service._select_recipes = AsyncMock(
             side_effect=lambda recipes, max_results: recipes[:max_results]
